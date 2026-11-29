@@ -227,3 +227,161 @@ def test_run_with_version(cli):
 
     assert result.exit_code == 0
     assert result.output.strip().endswith(__version__)
+
+
+SECRET_FILE = (
+    "TOKEN=secret\n"
+    "DERIVED=pre-${TOKEN}-post\n"
+    "PUBLIC=ok\n"
+    "token=lower\n"
+    "LITERAL=${MISSING:-fallback}\n"
+)
+
+
+def test_list_with_secret_key(cli, dotenv_path):
+    dotenv_path.write_text(SECRET_FILE)
+
+    result = cli.invoke(
+        dotenv_cli,
+        ['--file', dotenv_path, '--secret-key', 'TOKEN', 'list'],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert 'TOKEN' not in result.output
+    assert 'secret' not in result.output
+    assert 'DERIVED' not in result.output
+    assert 'PUBLIC=ok' in result.output
+    assert 'token=lower' in result.output
+    assert 'LITERAL=fallback' in result.output
+
+
+def test_list_with_repeated_secret_keys(cli, dotenv_path):
+    dotenv_path.write_text("S1=a\nS2=b\nX=${S1}${S2}\nY=z\n")
+
+    result = cli.invoke(
+        dotenv_cli,
+        ['--file', dotenv_path,
+         '--secret-key', 'S1', '--secret-key', 'S2', 'list'],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.output == 'Y=z\n'
+
+
+def test_list_with_secret_key_json_format(cli, dotenv_path):
+    import json
+
+    dotenv_path.write_text(SECRET_FILE)
+
+    result = cli.invoke(
+        dotenv_cli,
+        ['--file', dotenv_path, '--secret-key', 'TOKEN',
+         'list', '--format', 'json'],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        'PUBLIC': 'ok',
+        'token': 'lower',
+        'LITERAL': 'fallback',
+    }
+
+
+def test_list_with_secret_key_shell_format(cli, dotenv_path):
+    dotenv_path.write_text("TOKEN=a b\nDERIVED=${TOKEN}\nPUBLIC=x\n")
+
+    result = cli.invoke(
+        dotenv_cli,
+        ['--file', dotenv_path, '--secret-key', 'TOKEN',
+         'list', '--format', 'shell'],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert 'TOKEN' not in result.output
+    assert result.output == 'PUBLIC=x\n'
+
+
+def test_get_secret_key_is_like_missing(cli, dotenv_path):
+    dotenv_path.write_text(SECRET_FILE)
+
+    for key in ('TOKEN', 'DERIVED'):
+        result = cli.invoke(
+            dotenv_cli,
+            ['--file', dotenv_path, '--secret-key', 'TOKEN', 'get', key],
+        )
+
+        assert (result.exit_code, result.output) == (1, "")
+
+
+def test_get_non_secret_key_with_secret_filter(cli, dotenv_path):
+    dotenv_path.write_text(SECRET_FILE)
+
+    result = cli.invoke(
+        dotenv_cli,
+        ['--file', dotenv_path, '--secret-key', 'TOKEN', 'get', 'PUBLIC'],
+    )
+
+    assert (result.exit_code, result.output) == (0, "ok\n")
+
+
+def test_empty_secret_key_name_is_parameter_error(cli, dotenv_path):
+    dotenv_path.write_text("A=b\n")
+
+    for command in (['list'], ['get', 'A'], ['run', '--', 'true']):
+        result = cli.invoke(
+            dotenv_cli,
+            ['--file', dotenv_path, '--secret-key', ''] + command,
+        )
+
+        assert result.exit_code == 2, result.output
+        assert "Invalid value for '--secret-key'" in result.output
+
+
+def test_run_with_secret_key(tmp_path):
+    with sh.pushd(tmp_path):
+        (tmp_path / ".env").write_text(
+            "TOKEN=fromfile\nDERIVED=${TOKEN}-x\nPUBLIC=ok\nNOEQ\n"
+        )
+        env = dict(os.environ)
+        env.update({"LANG": "en_US.UTF-8", "TOKEN": "procvalue"})
+
+        public = sh.dotenv("--secret-key", "TOKEN", "run", "printenv",
+                           "PUBLIC", _env=env)
+        assert public == "ok\n"
+
+        missing = sh.dotenv("--secret-key", "TOKEN", "run", "printenv",
+                            "TOKEN", _env=env, _ok_code=[1])
+        assert missing == ""
+
+        derived = sh.dotenv("--secret-key", "TOKEN", "run", "printenv",
+                            "DERIVED", _env=env, _ok_code=[1])
+        assert derived == ""
+
+        noeq = sh.dotenv("--secret-key", "TOKEN", "run", "printenv",
+                         "NOEQ", _env=env, _ok_code=[1])
+        assert noeq == ""
+
+
+def test_run_with_secret_key_and_no_override(tmp_path):
+    with sh.pushd(tmp_path):
+        (tmp_path / ".env").write_text("TOKEN=fromfile\nPUBLIC=file\n")
+        env = dict(os.environ)
+        env.update({"LANG": "en_US.UTF-8",
+                    "TOKEN": "procvalue", "PUBLIC": "procpublic"})
+
+        result = sh.dotenv("--secret-key", "TOKEN", "run", "--no-override",
+                           "printenv", "PUBLIC", _env=env)
+        assert result == "procpublic\n"
+
+        missing = sh.dotenv("--secret-key", "TOKEN", "run", "--no-override",
+                            "printenv", "TOKEN", _env=env, _ok_code=[1])
+        assert missing == ""
+
+
+def test_run_without_secret_key_keeps_behavior(tmp_path):
+    with sh.pushd(tmp_path):
+        (tmp_path / ".env").write_text("a=b")
+
+        result = sh.dotenv("run", "printenv", "a")
+
+        assert result == "b\n"

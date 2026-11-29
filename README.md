@@ -113,6 +113,38 @@ config = StringIO("USER=foo\nEMAIL=foo@example.org")
 load_dotenv(stream=config)
 ```
 
+### Hide secret configuration
+
+When sharing a configuration with a colleague or running a command that only needs the
+non-sensitive settings, simply deleting the token entries is not enough: another entry
+may embed the token in its own value through variable expansion. Pass the names of the
+secret keys to `dotenv_values` to filter them out, together with every entry whose
+expanded value is derived from them:
+
+```python
+from dotenv import dotenv_values
+
+# .env:
+# TOKEN=abc123
+# API_URL=https://example.com/?token=${TOKEN}
+# PUBLIC=ok
+config = dotenv_values(".env", secret_keys=("TOKEN",))
+# config == {"PUBLIC": "ok"}
+```
+
+Secret key names are case-sensitive, and an empty name raises a `ValueError`. The same
+argument works with streams and with `interpolate=False`: literal values are kept
+unchanged in that case, but the entries named after a secret key are still removed.
+
+When filtering is enabled, the process environment is snapshotted before the file or
+stream is read. A reference first looks up the most recent assignment in the file, then
+the snapshot; the literal default of `${NAME:-default}` is only used when neither
+defines the name, and an unset reference expands to an empty string. An assignment
+without an equals sign still occupies the name, and referencing it yields an empty
+string. A value is filtered whenever it reads the string (including an empty string)
+associated with a secret name, or the already protected expansion of another entry.
+Reassigning a name only affects the references that come afterwards.
+
 ### Load .env files in IPython
 
 You can use dotenv in IPython.  By default, it will use `find_dotenv` to search for a
@@ -153,6 +185,24 @@ $ dotenv list --format=json
 }
 $ dotenv run -- python foo.py
 ```
+
+The repeatable global option `--secret-key NAME` keeps the named keys and everything
+derived from them out of the output. It applies to `list` (in every output format),
+`get` and `run`, and can be combined with `-f PATH`:
+
+```shell
+$ dotenv -f .env --secret-key TOKEN list
+PUBLIC=ok
+$ dotenv -f .env --secret-key TOKEN get TOKEN   # exits 1 with no output
+$ dotenv -f .env --secret-key TOKEN run -- python foo.py
+```
+
+With `run`, the command receives the same environment snapshot and the fully expanded
+values, merged according to `--override`/`--no-override`. Secret keys and values derived
+from them are removed from the environment passed to the command as well, including when
+they only existed in the process environment, so a removed key cannot be backfilled with
+the value of the same name from the environment. An empty secret key name is reported as
+a parameter error and the command exits with code 2.
 
 Run `dotenv --help` for more information about the options and subcommands.
 

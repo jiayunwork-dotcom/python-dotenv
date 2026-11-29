@@ -396,3 +396,232 @@ def test_dotenv_values_file_stream(dotenv_path):
         result = dotenv.dotenv_values(stream=f)
 
     assert result == {"a": "b"}
+
+
+def test_dotenv_values_without_secret_keys_is_unchanged(dotenv_path):
+    dotenv_path.write_text("TOKEN=secret\nPUBLIC=ok")
+
+    result = dotenv.dotenv_values(dotenv_path)
+
+    assert result == {"TOKEN": "secret", "PUBLIC": "ok"}
+
+
+def test_dotenv_values_filters_secret_key(dotenv_path):
+    dotenv_path.write_text("TOKEN=secret\nPUBLIC=ok")
+
+    result = dotenv.dotenv_values(dotenv_path, secret_keys=("TOKEN",))
+
+    assert result == {"PUBLIC": "ok"}
+
+
+def test_dotenv_values_secret_keys_are_case_sensitive(dotenv_path):
+    dotenv_path.write_text("TOKEN=secret\ntoken=other\nPUBLIC=ok")
+
+    result = dotenv.dotenv_values(dotenv_path, secret_keys=("TOKEN",))
+
+    assert result == {"token": "other", "PUBLIC": "ok"}
+
+
+@pytest.mark.parametrize("secret_keys", [("",), ("OK", "")])
+def test_dotenv_values_empty_secret_key_raises(secret_keys):
+    with pytest.raises(ValueError):
+        dotenv.dotenv_values(stream=io.StringIO("a=b"), secret_keys=secret_keys)
+
+
+def test_dotenv_values_stream_supports_secret_keys():
+    stream = io.StringIO("TOKEN=secret\nDERIVED=p-${TOKEN}\nPUBLIC=ok")
+
+    result = dotenv.dotenv_values(stream=stream, secret_keys=("TOKEN",))
+
+    assert result == {"PUBLIC": "ok"}
+
+
+def test_dotenv_values_filters_values_derived_from_secrets():
+    with mock.patch.dict(os.environ, {}, clear=True):
+        stream = io.StringIO(
+            "TOKEN=secret\n"
+            "DIRECT=${TOKEN}\n"
+            "TRANSITIVE=${DIRECT}\n"
+            "LITERAL=${MISSING:-default}\n"
+            "PLAIN=ok\n"
+        )
+
+        result = dotenv.dotenv_values(stream=stream, secret_keys=("TOKEN",))
+
+    assert result == {"LITERAL": "default", "PLAIN": "ok"}
+
+
+def test_dotenv_values_secret_in_snapshot_protects_references():
+    with mock.patch.dict(os.environ, {"TOKEN": "from-env"}, clear=True):
+        stream = io.StringIO("DERIVED=${TOKEN}\nPLAIN=ok")
+
+        result = dotenv.dotenv_values(stream=stream, secret_keys=("TOKEN",))
+
+    assert result == {"PLAIN": "ok"}
+
+
+def test_dotenv_values_missing_secret_uses_literal_default():
+    with mock.patch.dict(os.environ, {}, clear=True):
+        stream = io.StringIO("A=${TOKEN:-fallback}\nB=${TOKEN}")
+
+        result = dotenv.dotenv_values(stream=stream, secret_keys=("TOKEN",))
+
+    assert result == {"A": "fallback", "B": ""}
+
+
+def test_dotenv_values_no_equals_assignment_occupies_name():
+    with mock.patch.dict(os.environ, {}, clear=True):
+        stream = io.StringIO("TOKEN\nA=${TOKEN}\nB=${TOKEN:-ignored}\nC=ok")
+
+        result = dotenv.dotenv_values(stream=stream, secret_keys=("TOKEN",))
+
+    assert result == {"C": "ok"}
+
+
+def test_dotenv_values_empty_secret_value_still_protects():
+    with mock.patch.dict(os.environ, {"TOKEN": ""}, clear=True):
+        stream = io.StringIO("A=${TOKEN}\nB=ok")
+
+        result = dotenv.dotenv_values(stream=stream, secret_keys=("TOKEN",))
+
+    assert result == {"B": "ok"}
+
+
+def test_dotenv_values_redefinition_only_affects_later_references():
+    with mock.patch.dict(os.environ, {}, clear=True):
+        stream = io.StringIO(
+            "BEFORE=${TOKEN}\n"
+            "TOKEN=secret\n"
+            "AFTER=${TOKEN}\n"
+            "TOKEN=clean\n"
+            "REUSED=${TOKEN}\n"
+        )
+
+        result = dotenv.dotenv_values(stream=stream, secret_keys=("TOKEN",))
+
+    # BEFORE was expanded before TOKEN existed, so it stays public with an
+    # empty value; AFTER and REUSED read the secret name and are filtered.
+    assert result == {"BEFORE": ""}
+
+
+def test_dotenv_values_safe_reassignment_clears_protection():
+    with mock.patch.dict(os.environ, {}, clear=True):
+        stream = io.StringIO("TOKEN=secret\nA=${TOKEN}\nA=safe\nB=${A}")
+
+        result = dotenv.dotenv_values(stream=stream, secret_keys=("TOKEN",))
+
+    assert result == {"A": "safe", "B": "safe"}
+
+
+def test_dotenv_values_interpolate_false_still_filters_names():
+    with mock.patch.dict(os.environ, {"TOKEN": "x"}, clear=True):
+        stream = io.StringIO("TOKEN=abc\nA=${TOKEN}\nB=keep")
+
+        result = dotenv.dotenv_values(
+            stream=stream,
+            interpolate=False,
+            secret_keys=("TOKEN",),
+        )
+
+    assert result == {"A": "${TOKEN}", "B": "keep"}
+
+
+def test_dotenv_values_snapshot_taken_before_reading_stream():
+    from dotenv import main as dotenv_main
+
+    with mock.patch.dict(os.environ, {"X": "snapshot"}, clear=True):
+        original_parse_stream = dotenv_main.parse_stream
+
+        def mutate_environment_while_reading(stream):
+            # The snapshot must already exist by the time the stream is read.
+            os.environ["X"] = "mutated"
+            return original_parse_stream(stream)
+
+        with mock.patch.object(
+            dotenv_main, "parse_stream", mutate_environment_while_reading
+        ):
+            result = dotenv.dotenv_values(
+                stream=io.StringIO("A=${X}\n"),
+                secret_keys=("OTHER",),
+            )
+
+    assert result == {"A": "snapshot"}
+
+
+def test_dotenv_values_accepts_iterable_of_secret_keys():
+    stream = io.StringIO("S1=a\nS2=b\nY=z")
+
+    result = dotenv.dotenv_values(stream=stream, secret_keys=iter(("S1", "S2")))
+
+    assert result == {"Y": "z"}
+
+
+def test_command_env_removes_secret_and_protected_entries():
+    from dotenv.main import DotEnv
+
+    with mock.patch.dict(os.environ, {"TOKEN": "proctok"}, clear=True):
+        dotenv = DotEnv(
+            None,
+            stream=io.StringIO(
+                "TOKEN=filetok\nDERIVED=${TOKEN}\nPUBLIC=ok\nNOEQ\n"
+            ),
+            override=True,
+            secret_keys=("TOKEN",),
+        )
+
+        env = dotenv.command_env()
+
+    assert env == {"PUBLIC": "ok"}
+    assert "TOKEN" not in env
+    assert "DERIVED" not in env
+    assert "NOEQ" not in env
+
+
+def test_command_env_secret_only_in_snapshot_is_removed():
+    from dotenv.main import DotEnv
+
+    with mock.patch.dict(os.environ, {"TOKEN": "proctok", "PUBLIC": "p"}, clear=True):
+        dotenv = DotEnv(
+            None,
+            stream=io.StringIO("PUBLIC=file\n"),
+            override=True,
+            secret_keys=("TOKEN",),
+        )
+
+        env = dotenv.command_env()
+
+    assert "TOKEN" not in env
+    assert env["PUBLIC"] == "file"
+
+
+def test_command_env_no_override_keeps_snapshot_for_non_secrets():
+    from dotenv.main import DotEnv
+
+    with mock.patch.dict(os.environ, {"TOKEN": "t", "PUBLIC": "proc"}, clear=True):
+        dotenv = DotEnv(
+            None,
+            stream=io.StringIO("PUBLIC=file\n"),
+            override=False,
+            secret_keys=("TOKEN",),
+        )
+
+        env = dotenv.command_env()
+
+    assert env == {"PUBLIC": "proc"}
+    assert "TOKEN" not in env
+
+
+def test_command_env_does_not_mutate_process_environment():
+    from dotenv.main import DotEnv
+
+    with mock.patch.dict(os.environ, {"TOKEN": "t", "PUBLIC": "p"}, clear=True):
+        before = dict(os.environ)
+        dotenv = DotEnv(
+            None,
+            stream=io.StringIO("TOKEN=f\nEXTRA=x\n"),
+            secret_keys=("TOKEN",),
+        )
+
+        dotenv.command_env()
+
+        assert dict(os.environ) == before

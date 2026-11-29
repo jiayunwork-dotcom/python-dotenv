@@ -15,7 +15,7 @@ except ImportError:
                      'Run pip install "python-dotenv[cli]" to fix this.')
     sys.exit(1)
 
-from .main import dotenv_values, set_key, unset_key
+from .main import DotEnv, dotenv_values, set_key, unset_key
 from .version import __version__
 
 
@@ -43,11 +43,20 @@ def enumerate_env() -> Optional[str]:
 @click.option('-e', '--export', default=False,
               type=click.BOOL,
               help="Whether to write the dot file as an executable bash script.")
+@click.option('--secret-key', 'secret_keys', multiple=True, metavar='NAME',
+              help="Name of a key to keep out of the output. Can be repeated. "
+                   "Entries whose expanded value is derived from a secret key "
+                   "are hidden as well. Applies to 'list', 'get' and 'run'.")
 @click.version_option(version=__version__)
 @click.pass_context
-def cli(ctx: click.Context, file: Any, quote: Any, export: Any) -> None:
+def cli(ctx: click.Context, file: Any, quote: Any, export: Any,
+        secret_keys: List[str]) -> None:
     """This script is used to set, get or unset values from a .env file."""
-    ctx.obj = {'QUOTE': quote, 'EXPORT': export, 'FILE': file}
+    if any(name == '' for name in secret_keys):
+        raise click.BadParameter("Secret key names must be non-empty strings.",
+                                 param_hint="'--secret-key'")
+    ctx.obj = {'QUOTE': quote, 'EXPORT': export, 'FILE': file,
+               'SECRET_KEYS': secret_keys}
 
 
 @contextmanager
@@ -75,9 +84,10 @@ def stream_file(path: os.PathLike) -> Iterator[IO[str]]:
 def list(ctx: click.Context, format: bool) -> None:
     """Display all the stored key/value."""
     file = ctx.obj['FILE']
+    secret_keys = ctx.obj['SECRET_KEYS']
 
     with stream_file(file) as stream:
-        values = dotenv_values(stream=stream)
+        values = dotenv_values(stream=stream, secret_keys=secret_keys)
 
     if format == 'json':
         click.echo(json.dumps(values, indent=2, sort_keys=True))
@@ -113,9 +123,10 @@ def set(ctx: click.Context, key: Any, value: Any) -> None:
 def get(ctx: click.Context, key: Any) -> None:
     """Retrieve the value for the given key."""
     file = ctx.obj['FILE']
+    secret_keys = ctx.obj['SECRET_KEYS']
 
     with stream_file(file) as stream:
-        values = dotenv_values(stream=stream)
+        values = dotenv_values(stream=stream, secret_keys=secret_keys)
 
     stored_value = values.get(key)
     if stored_value:
@@ -149,35 +160,46 @@ def unset(ctx: click.Context, key: Any) -> None:
 def run(ctx: click.Context, override: bool, commandline: List[str]) -> None:
     """Run command with environment variables present."""
     file = ctx.obj['FILE']
+    secret_keys = ctx.obj['SECRET_KEYS']
     if not os.path.isfile(file):
         raise click.BadParameter(
             f'Invalid value for \'-f\' "{file}" does not exist.',
             ctx=ctx
         )
-    dotenv_as_dict = {
-        k: v
-        for (k, v) in dotenv_values(file).items()
-        if v is not None and (override or k not in os.environ)
-    }
 
     if not commandline:
         click.echo('No command given.')
         exit(1)
-    run_command(commandline, dotenv_as_dict)
+
+    if secret_keys:
+        # The snapshot and the fully expanded values are used to build the
+        # command environment once, without reading or mutating os.environ
+        # again afterwards.
+        dotenv = DotEnv(file, override=override, secret_keys=secret_keys)
+        cmd_env = dotenv.command_env()
+    else:
+        dotenv_as_dict = {
+            k: v
+            for (k, v) in dotenv_values(file).items()
+            if v is not None and (override or k not in os.environ)
+        }
+        cmd_env = {**os.environ, **dotenv_as_dict}
+
+    run_command(commandline, cmd_env)
 
 
 def run_command(command: List[str], env: Dict[str, str]) -> None:
     """Replace the current process with the specified command.
 
     Replaces the current process with the specified command and the variables from `env`
-    added in the current environment variables.
+    as its environment variables.
 
     Parameters
     ----------
     command: List[str]
         The command and it's parameters
     env: Dict
-        The additional environment variables
+        The complete environment variables to run the command with
 
     Returns
     -------
@@ -185,11 +207,6 @@ def run_command(command: List[str], env: Dict[str, str]) -> None:
         This function does not return any value. It replaces the current process with the new one.
 
     """
-    # copy the current environment variables and add the vales from
-    # `env`
-    cmd_env = os.environ.copy()
-    cmd_env.update(env)
-
     if sys.platform == 'win32':
         # execvpe on Windows returns control immediately
         # rather than once the command has finished.
@@ -197,9 +214,9 @@ def run_command(command: List[str], env: Dict[str, str]) -> None:
                   universal_newlines=True,
                   bufsize=0,
                   shell=False,
-                  env=cmd_env)
+                  env=env)
         _, _ = p.communicate()
 
         exit(p.returncode)
     else:
-        os.execvpe(command[0], args=command, env=cmd_env)
+        os.execvpe(command[0], args=command, env=env)

@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## Added
+
+* `dotenv_values` and stream-based parsing accept a `secret_keys` argument. The named
+  keys (case-sensitive) and any entry whose expanded value is derived from them are
+  filtered out of the returned dict. Empty key names raise `ValueError`.
+* CLI: repeatable global `--secret-key NAME` option for `list`, `get` and `run`.
+  `get` treats a filtered entry like a missing one (exit code 1, no output); an empty
+  secret key name is a parameter error (exit code 2).
+* When secret filtering is enabled, the process environment is snapshotted before the
+  file or stream is read, and `dotenv run` builds the command environment from that
+  snapshot and the fully expanded values without reading or mutating the process
+  environment again; removed secret keys cannot be backfilled from the environment.
+
 ## [1.1.1] - 2025-06-24
 
 ## Fixed

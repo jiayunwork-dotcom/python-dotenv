@@ -7,10 +7,11 @@ import sys
 import tempfile
 from collections import OrderedDict
 from contextlib import contextmanager
-from typing import IO, Dict, Iterable, Iterator, Mapping, Optional, Tuple, Union
+from typing import (IO, Dict, FrozenSet, Iterable, Iterator, List, Mapping,
+                    Optional, Set, Tuple, Union)
 
 from .parser import Binding, parse_stream
-from .variables import parse_variables
+from .variables import Literal, Variable, parse_variables
 
 # A type alias for a string path to be used for the paths in this file.
 # These paths may flow to `open()` and `shutil.move()`; `shutil.move()`
@@ -40,14 +41,23 @@ class DotEnv:
         encoding: Optional[str] = None,
         interpolate: bool = True,
         override: bool = True,
+        secret_keys: Iterable[str] = (),
     ) -> None:
+        secret_keys = tuple(secret_keys)
+        if any(not isinstance(name, str) or name == "" for name in secret_keys):
+            raise ValueError("Secret key names must be non-empty strings.")
+
         self.dotenv_path: Optional[StrPath] = dotenv_path
         self.stream: Optional[IO[str]] = stream
         self._dict: Optional[Dict[str, Optional[str]]] = None
+        self._resolved: Optional["OrderedDict[str, Optional[str]]"] = None
+        self._env_snapshot: Optional[Dict[str, str]] = None
+        self._protected_names: Optional[FrozenSet[str]] = None
         self.verbose: bool = verbose
         self.encoding: Optional[str] = encoding
         self.interpolate: bool = interpolate
         self.override: bool = override
+        self.secret_keys: Tuple[str, ...] = secret_keys
 
     @contextmanager
     def _get_stream(self) -> Iterator[IO[str]]:
@@ -65,20 +75,99 @@ class DotEnv:
             yield io.StringIO("")
 
     def dict(self) -> Dict[str, Optional[str]]:
-        """Return dotenv as dict"""
-        if self._dict:
+        """Return dotenv as dict, with secret keys and values derived from
+        them filtered out when ``secret_keys`` is set."""
+        if self._dict is not None:
             return self._dict
 
-        raw_values = self.parse()
+        resolved = self.resolved_dict()
 
-        if self.interpolate:
+        if self.secret_keys:
             self._dict = OrderedDict(
-                resolve_variables(raw_values, override=self.override)
+                (name, value)
+                for name, value in resolved.items()
+                if name not in self.protected_names
             )
         else:
-            self._dict = OrderedDict(raw_values)
+            self._dict = resolved
 
         return self._dict
+
+    def resolved_dict(self) -> "OrderedDict[str, Optional[str]]":
+        """Return the fully resolved dotenv values without any filtering."""
+        if self._resolved is not None:
+            return self._resolved
+
+        # Snapshot the process environment before reading the file or stream.
+        self._env_snapshot = dict(os.environ)
+        raw_values = list(self.parse())
+
+        if self.interpolate:
+            if self.secret_keys:
+                resolved, protected = resolve_variables_with_secrets(
+                    raw_values,
+                    secret_keys=self.secret_keys,
+                    env_snapshot=self._env_snapshot,
+                )
+            else:
+                resolved = OrderedDict(
+                    resolve_variables(raw_values, override=self.override)
+                )
+                protected = frozenset()
+        else:
+            resolved = OrderedDict(raw_values)
+            protected = frozenset(
+                name for name, _ in raw_values if name in self.secret_keys
+            )
+
+        self._resolved = resolved
+        self._protected_names = frozenset(protected)
+        return self._resolved
+
+    @property
+    def env_snapshot(self) -> Dict[str, str]:
+        """Process environment snapshot taken before the file or stream was read."""
+        if self._env_snapshot is None:
+            # Keep the snapshot consistent even if the property is accessed
+            # before the values have been resolved.
+            self._env_snapshot = dict(os.environ)
+        return self._env_snapshot
+
+    @property
+    def protected_names(self) -> FrozenSet[str]:
+        """Names of the entries that must be filtered out of public results."""
+        if self._protected_names is None:
+            self.resolved_dict()
+        assert self._protected_names is not None
+        return self._protected_names
+
+    def command_env(self) -> Dict[str, str]:
+        """Build the environment handed to a command.
+
+        The same environment snapshot and fully resolved values are used, with
+        each key resolved according to ``override``. Entries without an equals
+        sign do not participate, and secret keys and values derived from them
+        are removed on both the file and the snapshot side, so a removed key
+        cannot be backfilled from the environment.
+        """
+        resolved = self.resolved_dict()
+        cmd_env = dict(self.env_snapshot)
+        # Every secret key is removed from the snapshot side too, so a key
+        # absent from the file still cannot reach the command, and a removed
+        # key cannot be backfilled from the environment.
+        banned_names = self.protected_names.union(self.secret_keys)
+        for name in banned_names:
+            cmd_env.pop(name, None)
+        for name, value in resolved.items():
+            if value is None:
+                # Entries without an equals sign do not participate in the merge.
+                continue
+            if name in banned_names:
+                continue
+            if not self.override and name in self.env_snapshot:
+                continue
+            cmd_env[name] = value
+        return cmd_env
 
     def parse(self) -> Iterator[Tuple[str, Optional[str]]]:
         with self._get_stream() as stream:
@@ -255,6 +344,65 @@ def resolve_variables(
     return new_values
 
 
+def resolve_variables_with_secrets(
+    values: Iterable[Tuple[str, Optional[str]]],
+    secret_keys: Tuple[str, ...],
+    env_snapshot: Mapping[str, str],
+) -> Tuple["OrderedDict[str, Optional[str]]", FrozenSet[str]]:
+    """Resolve variables while tracking which values are derived from secrets.
+
+    A reference first looks up the last assignment seen so far in the file and
+    then the process environment snapshot. A value is protected when it reads
+    the string associated with a secret name (an empty string counts) or the
+    already protected expansion of another entry. Reassigning a name only
+    affects references that come afterwards.
+    """
+    secret_set = frozenset(secret_keys)
+    new_values: "OrderedDict[str, Optional[str]]" = OrderedDict()
+    protected: Set[str] = set()
+
+    for name, value in values:
+        if value is None:
+            # An assignment without an equals sign still occupies the name;
+            # referencing it yields an empty string.
+            result: Optional[str] = None
+            is_protected = name in secret_set
+        else:
+            parts: List[str] = []
+            is_protected = name in secret_set
+            for atom in parse_variables(value):
+                if isinstance(atom, Literal):
+                    parts.append(atom.value)
+                    continue
+
+                assert isinstance(atom, Variable)
+                if atom.name in new_values:
+                    # The last assignment in the file wins over the snapshot.
+                    resolved = new_values[atom.name]
+                    parts.append(resolved if resolved is not None else "")
+                    if atom.name in secret_set or atom.name in protected:
+                        is_protected = True
+                elif atom.name in env_snapshot:
+                    parts.append(env_snapshot[atom.name])
+                    if atom.name in secret_set:
+                        is_protected = True
+                else:
+                    # Neither the file nor the snapshot defines the name:
+                    # use the literal default, or an empty string.
+                    parts.append(
+                        atom.default if atom.default is not None else ""
+                    )
+            result = "".join(parts)
+
+        new_values[name] = result
+        if is_protected:
+            protected.add(name)
+        else:
+            protected.discard(name)
+
+    return new_values, frozenset(protected)
+
+
 def _walk_to_root(path: str) -> Iterator[str]:
     """
     Yield directories starting from the given directory up to the root
@@ -370,6 +518,7 @@ def dotenv_values(
     verbose: bool = False,
     interpolate: bool = True,
     encoding: Optional[str] = "utf-8",
+    secret_keys: Iterable[str] = (),
 ) -> Dict[str, Optional[str]]:
     """
     Parse a .env file and return its content as a dict.
@@ -383,6 +532,9 @@ def dotenv_values(
         stream: `StringIO` object with .env content, used if `dotenv_path` is `None`.
         verbose: Whether to output a warning if the .env file is missing.
         encoding: Encoding to be used to read the file.
+        secret_keys: Names of the keys to filter out, case-sensitive. Any other
+            entry whose expanded value is derived from one of those keys is
+            filtered out as well. Empty names raise `ValueError`.
 
     If both `dotenv_path` and `stream` are `None`, `find_dotenv()` is used to find the
     .env file.
@@ -397,4 +549,5 @@ def dotenv_values(
         interpolate=interpolate,
         override=True,
         encoding=encoding,
+        secret_keys=secret_keys,
     ).dict()
