@@ -1,23 +1,35 @@
 import io
 import logging
 import os
-import pathlib
-import shutil
+import re
 import sys
 import tempfile
+import threading
 from collections import OrderedDict
 from contextlib import contextmanager
-from typing import (IO, Dict, FrozenSet, Iterable, Iterator, List, Mapping,
-                    Optional, Set, Tuple, Union)
+from typing import (IO, Callable, Dict, FrozenSet, Iterable, Iterator, List,
+                    Mapping, Optional, Set, Tuple, Union)
 
 from .parser import Binding, parse_stream
 from .variables import Literal, Variable, parse_variables
 
 # A type alias for a string path to be used for the paths in this file.
-# These paths may flow to `open()` and `shutil.move()`; `shutil.move()`
-# only accepts string paths, not byte paths or file descriptors. See
-# https://github.com/python/typeshed/pull/6832.
+# These paths may flow to `open()`; on platforms without `fcntl` a
+# `threading.Lock` takes over the serialization of edits.
 StrPath = Union[str, "os.PathLike[str]"]
+
+# Matches the line ending of a record, if it has one. A single file may mix
+# LF, CRLF and CR endings and each record keeps its own.
+_LINE_ENDING = re.compile(r"(?:\r\n|\n|\r)$")
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+# Fallback lock for platforms without fcntl: it serializes edits within the
+# process, which is the best effort available without an OS-level lock.
+_edit_lock_fallback = threading.Lock()
 
 logger = logging.getLogger(__name__)
 
@@ -217,25 +229,215 @@ def get_key(
 
 
 @contextmanager
-def rewrite(
+def _edit_lock(path: StrPath) -> Iterator[None]:
+    """Serialize edits of ``path`` across processes and threads.
+
+    The lock is taken on the containing directory rather than on the file
+    itself: the file is replaced atomically during a successful edit, which
+    would release a lock held on the old inode. No lock files are left
+    behind. On platforms without ``fcntl`` a process-wide lock is used.
+    """
+    if fcntl is not None:
+        directory = os.path.dirname(os.path.abspath(os.fspath(path)))
+        lock_fd = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+    else:
+        with _edit_lock_fallback:
+            yield
+
+
+def _read_edit_base(path: StrPath, encoding: Optional[str]) -> Optional[bytes]:
+    """Read the bytes an edit is based on, or ``None`` if the file is absent."""
+    try:
+        with open(path, "rb") as source:
+            return source.read()
+    except FileNotFoundError:
+        return None
+
+
+# A standalone blank line contains only whitespace before its line ending
+# (or before EOF). Blank lines preceding a record belong to no record and are
+# emitted as their own, byte-identical chunks. The non-greedy match stops at
+# the first non-whitespace character of the record itself.
+_BLANK_RUN = re.compile(r"\s*?(?=\S|$)")
+
+
+def _record_chunks(content: str) -> Iterator[Tuple[bool, str, Optional[str]]]:
+    """Split ``content`` into ``(is_record, text, key)`` pieces.
+
+    Pieces with ``is_record`` False are standalone blank lines, standalone
+    comments and invalid lines, copied straight from the input so mixed LF,
+    CRLF and CR endings survive an edit byte for byte. Standalone blank
+    lines preceding a record belong to no record and are emitted separately
+    instead of staying attached to it.
+
+    The parser supplies each binding's exact character span, even across
+    quoted multiline values and mixed line endings; every emitted piece is
+    sliced verbatim from the raw content using those spans.
+    """
+    cursor = 0
+
+    for binding in with_warn_for_invalid_lines(parse_stream(io.StringIO(content))):
+        start, end = binding.original.span
+
+        # The parser folds standalone blank lines into the next binding's
+        # span. Emit any gap first, then split the leading blank run out of
+        # the binding itself so it never counts as part of the record.
+        if start > cursor:
+            yield False, content[cursor:start], None
+            cursor = start
+
+        if binding.key is None:
+            yield False, content[cursor:end], None
+            cursor = end
+            continue
+
+        relative = content[start:end]
+        blank_match = _BLANK_RUN.match(relative)
+        assert blank_match is not None
+        blank_end = start + blank_match.end()
+        if blank_end > cursor:
+            yield False, content[cursor:blank_end], None
+            cursor = blank_end
+
+        yield True, content[cursor:end], binding.key
+        cursor = end
+
+    if cursor < len(content):
+        yield False, content[cursor:], None
+
+
+def _line_ending(text: str) -> str:
+    match = _LINE_ENDING.search(text)
+    return match.group(0) if match is not None else ""
+
+
+# A transform receives the decoded current content and returns the new
+# content together with a flag telling whether anything changed.
+EditTransform = Callable[[str], Tuple[str, bool]]
+
+
+def _edit_dotenv(
     path: StrPath,
     encoding: Optional[str],
-) -> Iterator[Tuple[IO[str], IO[str]]]:
-    pathlib.Path(path).touch()
+    transform: "EditTransform",
+) -> Optional[bytes]:
+    """Apply ``transform`` to ``path`` and publish the result atomically.
 
-    with tempfile.NamedTemporaryFile(mode="w", encoding=encoding, delete=False) as dest:
-        error = None
+    Returns the new bytes when the edit changed the file, and ``None`` when
+    the transform decided not to edit anything (a missing key on ``unset``).
+    Raises ``BlockingIOError`` if the file changed between the read and the
+    publication; the file on disk is then left untouched.
+    """
+    with _edit_lock(path):
+        text_encoding = encoding or "utf-8"
+        base_bytes = _read_edit_base(path, encoding)
+        base_text = (
+            base_bytes.decode(text_encoding) if base_bytes is not None else ""
+        )
+        output, changed = transform(base_text)
+
+        if not changed:
+            return None
+
+        if _read_edit_base(path, encoding) != base_bytes:
+            # Another writer (not going through this lock) committed in the
+            # meantime: publishing would clobber their change with a stale
+            # copy. Refuse the edit instead.
+            raise BlockingIOError("dotenv edit conflict")
+
+        directory = os.path.dirname(os.path.abspath(os.fspath(path)))
+        existed = base_bytes is not None
+        old_mode = os.stat(path).st_mode if existed else None
+
+        # mkstemp creates the staging file with 0600, so the staged content
+        # is readable and writable by the owner only while it exists.
+        tmp_fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=".dotenv-")
+        staging_name: Optional[str] = tmp_name
         try:
-            with open(path, encoding=encoding) as source:
-                yield (source, dest)
-        except BaseException as err:
-            error = err
+            try:
+                output_bytes = output.encode(text_encoding)
+                with os.fdopen(tmp_fd, "wb") as dest:
+                    dest.write(output_bytes)
+                    dest.flush()
+                    os.fsync(dest.fileno())
 
-    if error is None:
-        shutil.move(dest.name, path)
-    else:
-        os.unlink(dest.name)
-        raise error from None
+                if existed:
+                    # Keep the original read, write and execute bits.
+                    os.chmod(tmp_name, old_mode)  # type: ignore[arg-type]
+                os.replace(tmp_name, path)
+                staging_name = None
+                try:
+                    dir_fd = os.open(directory, os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    # The rename itself is durable enough; fsync of the
+                    # directory is only a best-effort durability hint.
+                    pass
+            except BaseException:
+                # Publication failed: keep the pre-edit file and drop the
+                # unpublished staging content.
+                if staging_name is not None:
+                    os.unlink(staging_name)
+                raise
+        finally:
+            if staging_name is not None and os.path.exists(staging_name):
+                os.unlink(staging_name)
+
+        return output_bytes
+
+
+def _set_transform(
+    key_to_set: str,
+    line_out: str,
+) -> EditTransform:
+    def transform(content: str) -> Tuple[str, bool]:
+        output = io.StringIO()
+        replaced = False
+
+        for is_record, text, key in _record_chunks(content):
+            if is_record and key == key_to_set:
+                output.write(line_out)
+                output.write(_line_ending(text) or "\n")
+                replaced = True
+            else:
+                output.write(text)
+
+        if not replaced:
+            # Append a new record; make sure it starts on its own line.
+            if content and not content.endswith(("\n", "\r")):
+                output.write("\n")
+            output.write(line_out)
+            output.write("\n")
+
+        return output.getvalue(), True
+
+    return transform
+
+
+def _unset_transform(key_to_unset: str) -> EditTransform:
+    def transform(content: str) -> Tuple[str, bool]:
+        output = io.StringIO()
+        removed = False
+
+        for is_record, text, key in _record_chunks(content):
+            if is_record and key == key_to_unset:
+                # The record is dropped together with its own line ending.
+                removed = True
+            else:
+                output.write(text)
+
+        return output.getvalue(), removed
+
+    return transform
 
 
 def set_key(
@@ -247,10 +449,20 @@ def set_key(
     encoding: Optional[str] = "utf-8",
 ) -> Tuple[Optional[bool], str, str]:
     """
-    Adds or Updates a key/value to the given .env
+    Add or update a key/value in the given .env file.
 
-    If the .env path given doesn't exist, fails instead of risking creating
-    an orphan .env somewhere in the filesystem
+    Every existing record named ``key_to_set`` is replaced in place; each
+    replacement keeps that record's own line ending (LF, CRLF or CR), and a
+    missing ending gets an LF. If the key is absent, a new record is
+    appended, preceded by an LF when the file does not end with a line
+    ending. Standalone blank lines, standalone comments and untouched
+    records are left byte for byte unchanged, including their line endings.
+
+    The file is edited atomically: readers only ever see the old or the new
+    version. Existing files keep their read, write and execute permission
+    bits; a newly created file uses mode 0600. If the file changed between
+    the read and the publication, ``BlockingIOError`` is raised and the file
+    is left untouched.
     """
     if quote_mode not in ("always", "auto", "never"):
         raise ValueError(f"Unknown quote_mode: {quote_mode}")
@@ -264,24 +476,12 @@ def set_key(
     else:
         value_out = value_to_set
     if export:
-        line_out = f"export {key_to_set}={value_out}\n"
+        line_out = f"export {key_to_set}={value_out}"
     else:
-        line_out = f"{key_to_set}={value_out}\n"
+        line_out = f"{key_to_set}={value_out}"
 
-    with rewrite(dotenv_path, encoding=encoding) as (source, dest):
-        replaced = False
-        missing_newline = False
-        for mapping in with_warn_for_invalid_lines(parse_stream(source)):
-            if mapping.key == key_to_set:
-                dest.write(line_out)
-                replaced = True
-            else:
-                dest.write(mapping.original.string)
-                missing_newline = not mapping.original.string.endswith("\n")
-        if not replaced:
-            if missing_newline:
-                dest.write("\n")
-            dest.write(line_out)
+    _edit_dotenv(dotenv_path, encoding=encoding,
+                 transform=_set_transform(key_to_set, line_out))
 
     return True, key_to_set, value_to_set
 
@@ -293,30 +493,33 @@ def unset_key(
     encoding: Optional[str] = "utf-8",
 ) -> Tuple[Optional[bool], str]:
     """
-    Removes a given key from the given `.env` file.
+    Remove every record named ``key_to_unset`` from the given .env file.
 
-    If the .env path given doesn't exist, fails.
-    If the given key doesn't exist in the .env, fails.
+    Each removed record is dropped together with its own line ending; the
+    standalone blank lines preceding it are preserved. Standalone comments,
+    standalone blank lines and untouched records stay byte for byte
+    unchanged.
+
+    Returns ``(None, key)`` without creating or modifying the file when the
+    path does not exist or holds no record with that name. Successful edits
+    are atomic and preserve the file's permission bits; a conflicting edit
+    raises ``BlockingIOError`` and leaves the file untouched.
     """
     if not os.path.exists(dotenv_path):
         logger.warning("Can't delete from %s - it doesn't exist.", dotenv_path)
         return None, key_to_unset
 
-    removed = False
-    with rewrite(dotenv_path, encoding=encoding) as (source, dest):
-        for mapping in with_warn_for_invalid_lines(parse_stream(source)):
-            if mapping.key == key_to_unset:
-                removed = True
-            else:
-                dest.write(mapping.original.string)
+    result = _edit_dotenv(dotenv_path, encoding=encoding,
+                          transform=_unset_transform(key_to_unset))
 
-    if not removed:
+    if result is None:
         logger.warning(
-            "Key %s not removed from %s - key doesn't exist.", key_to_unset, dotenv_path
+            "Key %s not removed from %s - key doesn't exist.",
+            key_to_unset, dotenv_path,
         )
         return None, key_to_unset
 
-    return removed, key_to_unset
+    return True, key_to_unset
 
 
 def resolve_variables(

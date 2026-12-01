@@ -1,5 +1,6 @@
 import codecs
 import re
+from dataclasses import dataclass
 from typing import (IO, Iterator, Match, NamedTuple, Optional,  # noqa:F401
                     Pattern, Sequence, Tuple)
 
@@ -25,9 +26,21 @@ _double_quote_escapes = make_regex(r"\\[\\'\"abfnrtv]")
 _single_quote_escapes = make_regex(r"\\[\\']")
 
 
-class Original(NamedTuple):
+@dataclass(frozen=True)
+class Original:
     string: str
     line: int
+    span: "Tuple[int, int]" = (0, 0)
+
+    def __eq__(self, other: object) -> bool:
+        # Keep historical equality semantics: the character span is editing
+        # metadata and must not affect comparisons relying on string and line.
+        if not isinstance(other, Original):
+            return NotImplemented
+        return self.string == other.string and self.line == other.line
+
+    def __hash__(self) -> int:
+        return hash((self.string, self.line))
 
 
 class Binding(NamedTuple):
@@ -75,6 +88,7 @@ class Reader:
         return Original(
             string=self.string[self.mark.chars:self.position.chars],
             line=self.mark.line,
+            span=(self.mark.chars, self.position.chars),
         )
 
     def peek(self, count: int) -> str:

@@ -1,8 +1,10 @@
 import io
 import logging
 import os
+import stat
 import sys
 import textwrap
+import threading
 from unittest import mock
 
 import pytest
@@ -182,10 +184,225 @@ def test_unset_non_existent_file(tmp_path):
         result = dotenv.unset_key(nx_path, "foo")
 
     assert result == (None, "foo")
+    assert not nx_path.exists()
     mock_warning.assert_called_once_with(
         "Can't delete from %s - it doesn't exist.",
         nx_path,
     )
+
+
+def test_unset_missing_key_does_not_touch_file(dotenv_path):
+    dotenv_path.write_bytes(b"a=b\n# comment\n")
+    dotenv_path.chmod(0o640)
+    before = dotenv_path.stat()
+    logger = logging.getLogger("dotenv.main")
+
+    with mock.patch.object(logger, "warning") as mock_warning:
+        result = dotenv.unset_key(dotenv_path, "missing")
+
+    after = dotenv_path.stat()
+    assert result == (None, "missing")
+    assert dotenv_path.read_bytes() == b"a=b\n# comment\n"
+    assert after.st_mtime_ns == before.st_mtime_ns
+    assert stat.S_IMODE(after.st_mode) == 0o640
+    mock_warning.assert_called_once_with(
+        "Key %s not removed from %s - key doesn't exist.", "missing", dotenv_path
+    )
+
+
+@pytest.mark.parametrize(
+    "before,key,value,after",
+    [
+        # Each replaced record keeps its own line ending; the file may mix them.
+        (b"a=1\r\nb=2\na=3\n", "a", "x", b"a='x'\r\nb=2\na='x'\n"),
+        (b"a=1\rb=2\r", "a", "x", b"a='x'\rb=2\r"),
+        # A record without an ending gets an LF.
+        (b"a=1", "a", "x", b"a='x'\n"),
+        # All occurrences of the key are replaced.
+        (b"a=1\na=2\r\na=3", "a", "x", b"a='x'\na='x'\r\na='x'\n"),
+        # Appending adds a separating LF only when one is missing.
+        (b"a=b", "c", "d", b"a=b\nc='d'\n"),
+        (b"a=b\n", "c", "d", b"a=b\nc='d'\n"),
+        (b"a=b\r\n", "c", "d", b"a=b\r\nc='d'\n"),
+        (b"a=b\r", "c", "d", b"a=b\rc='d'\n"),
+        # Untouched regions, including quoted multiline values and blank or
+        # comment lines, are preserved byte for byte.
+        (
+            b"# header\r\n\r\na=1\nm='line1\nline2'\n  \n",
+            "a",
+            "z",
+            b"# header\r\n\r\na='z'\nm='line1\nline2'\n  \n",
+        ),
+        # Empty values and keys without an equals sign are ordinary records.
+        (b"empty=\nnoeq\n", "empty", "", b"empty=''\nnoeq\n"),
+        (b"empty=\nnoeq\n", "noeq", "v", b"empty=\nnoeq='v'\n"),
+    ],
+)
+def test_set_key_preserves_bytes_and_line_endings(dotenv_path, before, key, value, after):
+    dotenv_path.write_bytes(before)
+
+    result = dotenv.set_key(dotenv_path, key, value)
+
+    assert result == (True, key, value)
+    assert dotenv_path.read_bytes() == after
+
+
+def test_set_key_export_option_unchanged(dotenv_path):
+    dotenv_path.write_bytes(b"a=old\r\n")
+
+    result = dotenv.set_key(dotenv_path, "a", "new", export=True)
+
+    assert result == (True, "a", "new")
+    assert dotenv_path.read_bytes() == b"export a='new'\r\n"
+
+
+@pytest.mark.parametrize(
+    "before,key,after",
+    [
+        # The record and its own line ending are removed; surrounding blank
+        # and comment lines survive byte for byte.
+        (b"# c\n\na=1\n\nb=2\r\n\na=3\r", "a", b"# c\n\n\nb=2\r\n\n"),
+        (b"\r\na=1\r\nb=2\r\n", "a", b"\r\nb=2\r\n"),
+        (b"a=1\r\n\r\nb=2\n", "a", b"\r\nb=2\n"),
+        (b"a=1\rb=2\r", "a", b"b=2\r"),
+        # A key without an equals sign is a record too.
+        (b"only\nrest=1\n", "only", b"rest=1\n"),
+        # Repeated records are all removed, each with its own ending.
+        (b"a=1\na=2\r\nb=3\n", "a", b"b=3\n"),
+        # A quoted multiline value is removed as a single record.
+        (b"m='line1\nline2'\nb=2\n", "m", b"b=2\n"),
+    ],
+)
+def test_unset_key_preserves_bytes_and_line_endings(dotenv_path, before, key, after):
+    dotenv_path.write_bytes(before)
+
+    result = dotenv.unset_key(dotenv_path, key)
+
+    assert result == (True, key)
+    assert dotenv_path.read_bytes() == after
+
+
+def test_set_key_creates_new_file_with_owner_only_mode(tmp_path):
+    path = tmp_path / "new.env"
+
+    result = dotenv.set_key(path, "a", "b")
+
+    assert result == (True, "a", "b")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.read_bytes() == b"a='b'\n"
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o751, 0o600])
+def test_set_and_unset_keep_existing_mode(dotenv_path, mode):
+    dotenv_path.write_bytes(b"a=1\nb=2\n")
+    dotenv_path.chmod(mode)
+
+    dotenv.set_key(dotenv_path, "a", "x")
+    assert stat.S_IMODE(dotenv_path.stat().st_mode) == mode
+
+    dotenv.unset_key(dotenv_path, "b")
+    assert stat.S_IMODE(dotenv_path.stat().st_mode) == mode
+
+
+def test_edit_leaves_no_staging_files(dotenv_path):
+    dotenv_path.write_bytes(b"a=1\n")
+    directory = dotenv_path.parent
+
+    dotenv.set_key(dotenv_path, "a", "x")
+    dotenv.set_key(dotenv_path, "b", "y")
+    dotenv.unset_key(dotenv_path, "a")
+
+    assert [p.name for p in directory.iterdir()] == [dotenv_path.name]
+
+
+def test_set_key_edit_conflict_raises_and_preserves_file(dotenv_path):
+    from dotenv import main as dotenv_main
+
+    dotenv_path.write_bytes(b"a=1\n")
+    original_read = dotenv_main._read_edit_base
+
+    def read_with_external_commit(path, encoding):
+        result = original_read(path, encoding)
+        if read_with_external_commit.calls == 1:  # the verification read
+            path.write_bytes(b"a=external\n")
+            return original_read(path, encoding)
+        read_with_external_commit.calls += 1
+        return result
+
+    read_with_external_commit.calls = 0
+
+    with mock.patch.object(dotenv_main, "_read_edit_base", read_with_external_commit):
+        with pytest.raises(BlockingIOError, match="dotenv edit conflict"):
+            dotenv.set_key(dotenv_path, "a", "x")
+
+    assert dotenv_path.read_bytes() == b"a=external\n"
+    assert [p.name for p in dotenv_path.parent.iterdir()] == [dotenv_path.name]
+
+
+def test_unset_key_edit_conflict_raises_and_preserves_file(dotenv_path):
+    from dotenv import main as dotenv_main
+
+    dotenv_path.write_bytes(b"a=1\n")
+    original_read = dotenv_main._read_edit_base
+
+    def read_with_external_commit(path, encoding):
+        result = original_read(path, encoding)
+        if read_with_external_commit.calls == 1:
+            path.write_bytes(b"a=external\n")
+            return original_read(path, encoding)
+        read_with_external_commit.calls += 1
+        return result
+
+    read_with_external_commit.calls = 0
+
+    with mock.patch.object(dotenv_main, "_read_edit_base", read_with_external_commit):
+        with pytest.raises(BlockingIOError, match="dotenv edit conflict"):
+            dotenv.unset_key(dotenv_path, "a")
+
+    assert dotenv_path.read_bytes() == b"a=external\n"
+
+
+def test_failed_publication_keeps_original_file(dotenv_path):
+    from dotenv import main as dotenv_main
+
+    dotenv_path.write_bytes(b"a=1\n")
+    before = dotenv_path.stat()
+
+    with mock.patch.object(dotenv_main.os, "replace", side_effect=OSError("boom")):
+        with pytest.raises(OSError, match="boom"):
+            dotenv.set_key(dotenv_path, "a", "x")
+
+    assert dotenv_path.read_bytes() == b"a=1\n"
+    assert dotenv_path.stat().st_ino == before.st_ino
+    assert [p.name for p in dotenv_path.parent.iterdir()] == [dotenv_path.name]
+
+
+def test_concurrent_edits_are_serialized_without_lost_updates(dotenv_path):
+    dotenv_path.write_bytes(b"base=1\n")
+    errors = []
+
+    def worker(index):
+        try:
+            for iteration in range(25):
+                dotenv.set_key(dotenv_path, f"k{index}", str(iteration))
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    content = dotenv_path.read_bytes()
+    assert content.startswith(b"base=1\n")
+    for index in range(4):
+        records = [
+            line for line in content.splitlines() if line.startswith(f"k{index}=".encode())
+        ]
+        assert records == [f"k{index}='24'".encode()]
+    assert [p.name for p in dotenv_path.parent.iterdir()] == [dotenv_path.name]
 
 
 def prepare_file_hierarchy(path):

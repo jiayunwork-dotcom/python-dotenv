@@ -1,5 +1,6 @@
 import os
 import sh
+import stat
 from pathlib import Path
 from typing import Optional
 
@@ -8,6 +9,21 @@ import pytest
 import dotenv
 from dotenv.cli import cli as dotenv_cli
 from dotenv.version import __version__
+
+
+def stderr_of(result) -> str:
+    """Return the captured standard error across Click versions.
+
+    Click >= 8.2 separates streams and exposes ``stderr``; older versions
+    merge everything into ``output`` (mixed stderr is only used when there is
+    no standard output, which is the case for the conflict tests below).
+    """
+    return getattr(result, "stderr", result.output)
+
+
+def stdout_of(result) -> str:
+    """Return the captured standard output across Click versions."""
+    return getattr(result, "stdout", result.output)
 
 
 @pytest.mark.parametrize(
@@ -97,8 +113,97 @@ def test_unset_existing_value(cli, dotenv_path):
 def test_unset_non_existent_value(cli, dotenv_path):
     result = cli.invoke(dotenv_cli, ['--file', dotenv_path, 'unset', 'a'])
 
-    assert (result.exit_code, result.output) == (1, "")
+    assert result.exit_code == 1
+    assert stdout_of(result) == ""
     assert dotenv_path.read_text() == ""
+
+
+def _patch_conflicting_edit(monkeypatch):
+    """Make the verification read observe an externally committed change."""
+    from dotenv import main as dotenv_main
+
+    original_read = dotenv_main._read_edit_base
+    calls = {"count": 0}
+
+    def read_with_external_commit(path, encoding):
+        result = original_read(path, encoding)
+        calls["count"] += 1
+        if calls["count"] == 2:
+            with open(path, "wb") as stream:
+                stream.write(b"a=external\n")
+            return original_read(path, encoding)
+        return result
+
+    monkeypatch.setattr(dotenv_main, "_read_edit_base", read_with_external_commit)
+
+
+def test_set_edit_conflict(cli, dotenv_path, monkeypatch):
+    dotenv_path.write_bytes(b"a=1\n")
+    _patch_conflicting_edit(monkeypatch)
+
+    result = cli.invoke(dotenv_cli, ['--file', dotenv_path, 'set', 'a', 'x'])
+
+    assert result.exit_code == 2
+    assert stdout_of(result) == ""
+    assert stderr_of(result) == "dotenv edit conflict\n"
+    assert dotenv_path.read_bytes() == b"a=external\n"
+
+
+def test_unset_edit_conflict(cli, dotenv_path, monkeypatch):
+    dotenv_path.write_bytes(b"a=1\n")
+    _patch_conflicting_edit(monkeypatch)
+
+    result = cli.invoke(dotenv_cli, ['--file', dotenv_path, 'unset', 'a'])
+
+    assert result.exit_code == 2
+    assert stdout_of(result) == ""
+    assert stderr_of(result) == "dotenv edit conflict\n"
+    assert dotenv_path.read_bytes() == b"a=external\n"
+
+
+def test_set_keeps_line_endings_and_file_mode(cli, dotenv_path):
+    dotenv_path.write_bytes(b"a=1\r\nb=2\n")
+    dotenv_path.chmod(0o640)
+
+    result = cli.invoke(dotenv_cli, ['--file', dotenv_path, 'set', 'a', 'x'])
+
+    assert result.exit_code == 0
+    assert stdout_of(result) == "a=x\n"
+    assert dotenv_path.read_bytes() == b"a='x'\r\nb=2\n"
+    assert stat.S_IMODE(dotenv_path.stat().st_mode) == 0o640
+
+
+def test_unset_keeps_line_endings_and_file_mode(cli, dotenv_path):
+    dotenv_path.write_bytes(b"a=1\r\n\r\nb=2\n")
+    dotenv_path.chmod(0o751)
+
+    result = cli.invoke(dotenv_cli, ['--file', dotenv_path, 'unset', 'a'])
+
+    assert result.exit_code == 0
+    assert stdout_of(result) == "Successfully removed a\n"
+    assert dotenv_path.read_bytes() == b"\r\nb=2\n"
+    assert stat.S_IMODE(dotenv_path.stat().st_mode) == 0o751
+
+
+def test_set_creates_missing_file_with_mode_600(cli, tmp_path):
+    path = tmp_path / "created.env"
+
+    result = cli.invoke(dotenv_cli, ['--file', str(path), 'set', 'a', 'b'])
+
+    assert result.exit_code == 0
+    assert stdout_of(result) == "a=b\n"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.read_bytes() == b"a='b'\n"
+
+
+def test_unset_missing_path_does_not_create_file(cli, tmp_path):
+    path = tmp_path / "absent.env"
+
+    result = cli.invoke(dotenv_cli, ['--file', str(path), 'unset', 'a'])
+
+    assert result.exit_code == 1
+    assert stdout_of(result) == ""
+    assert not path.exists()
 
 
 @pytest.mark.parametrize(

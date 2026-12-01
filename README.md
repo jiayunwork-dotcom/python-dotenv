@@ -98,6 +98,50 @@ config = {
 }
 ```
 
+### Edit a .env file
+
+`set_key` and `unset_key` edit a `.env` file in place without disturbing anything
+else in it. Existing line endings are preserved: a file may mix LF, CRLF and CR and
+each record keeps its own ending; a replaced record that had no ending gets an LF.
+Standalone blank lines, standalone comments and records that are not touched stay
+byte for byte unchanged, including quoted multiline values, empty values and keys
+written without an equals sign. Blank lines before a record do not belong to it.
+
+```python
+from dotenv import set_key, unset_key
+
+# Replaces every record named "KEY"; appends the key if it is absent.
+set_key(".env", "KEY", "value")           # -> (True, "KEY", "value")
+
+# Removes every record named "KEY" together with its own line ending.
+unset_key(".env", "KEY")                  # -> (True, "KEY")
+```
+
+A `set_key` call replaces every occurrence of the key, each in place. When the key
+does not exist yet it is appended, preceded by an LF if the file does not already end
+with a line ending. `unset_key` returns `(None, key)` without creating or modifying
+the file when the path is missing or holds no record with that name.
+
+Edits are atomic: readers only ever see the complete old or the complete file. The
+staging content is written with owner-only permissions (`0600`); a successfully edited
+existing file keeps its original read, write and execute bits, while a newly created
+file is `0600`. If the file changed between the read and the publication of an edit,
+the stale edit is rejected with `BlockingIOError` instead of overwriting the newer
+version, and the file on disk is left untouched:
+
+```python
+try:
+    set_key(".env", "KEY", "value")
+except BlockingIOError:
+    ...  # another writer committed first; re-read and retry if appropriate
+```
+
+On the command line, `dotenv -f PATH set KEY VALUE` and
+`dotenv -f PATH unset KEY` print their usual success message only after the edit is
+committed. A missing key makes `unset` exit `1` with no output and leaves the file
+alone; a conflicting edit makes either command exit `2`, write nothing to standard
+output and print the single line `dotenv edit conflict` to standard error.
+
 ### Parse configuration as a stream
 
 `load_dotenv` and `dotenv_values` accept [streams][python_streams] via their `stream`

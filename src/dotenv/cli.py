@@ -106,11 +106,20 @@ def list(ctx: click.Context, format: bool) -> None:
 @click.argument('key', required=True)
 @click.argument('value', required=True)
 def set(ctx: click.Context, key: Any, value: Any) -> None:
-    """Store the given key/value."""
+    """Store the given key/value.
+
+    Exits 0 after the edit is committed, 1 when it could not be applied, or
+    2 on an edit conflict (standard output stays empty and the single line
+    "dotenv edit conflict" is written to standard error).
+    """
     file = ctx.obj['FILE']
     quote = ctx.obj['QUOTE']
     export = ctx.obj['EXPORT']
-    success, key, value = set_key(file, key, value, quote, export)
+    try:
+        success, key, value = set_key(file, key, value, quote, export)
+    except BlockingIOError:
+        click.echo('dotenv edit conflict', err=True)
+        ctx.exit(2)
     if success:
         click.echo(f'{key}={value}')
     else:
@@ -139,10 +148,20 @@ def get(ctx: click.Context, key: Any) -> None:
 @click.pass_context
 @click.argument('key', required=True)
 def unset(ctx: click.Context, key: Any) -> None:
-    """Removes the given key."""
+    """Remove the given key.
+
+    Exits 0 after the removal is committed, 1 when the key is absent (the
+    file is left untouched and nothing is printed), or 2 on an edit
+    conflict (standard output stays empty and the single line
+    "dotenv edit conflict" is written to standard error).
+    """
     file = ctx.obj['FILE']
     quote = ctx.obj['QUOTE']
-    success, key = unset_key(file, key, quote)
+    try:
+        success, key = unset_key(file, key, quote)
+    except BlockingIOError:
+        click.echo('dotenv edit conflict', err=True)
+        ctx.exit(2)
     if success:
         click.echo(f"Successfully removed {key}")
     else:

@@ -20,6 +20,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   snapshot and the fully expanded values without reading or mutating the process
   environment again; removed secret keys cannot be backfilled from the environment.
 
+## Fixed
+
+* `set_key`, `unset_key` and the `dotenv set`/`dotenv unset` commands now edit regular
+  files in place without rewriting unrelated content. Each record keeps its own line
+  ending (a file may mix LF, CRLF and CR), standalone blank lines, standalone comments
+  and untouched records are preserved byte for byte, and the original permission bits
+  are retained; newly created files use mode 0600. `unset` of a missing key no longer
+  rewrites the file and returns `(None, key)`; a missing path is never created.
+* Edits are atomic and serialized through a lock: readers only ever see a complete
+  version, successful edits cannot be overwritten by a stale copy committed later, and
+  a conflicting edit raises `BlockingIOError` in the library or makes the CLI exit 2
+  with no standard output and the single standard-error line `dotenv edit conflict`.
+  A failed publication leaves the original file in place and removes the staging file.
+
 ## [1.1.1] - 2025-06-24
 
 ## Fixed
