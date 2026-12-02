@@ -145,6 +145,39 @@ string. A value is filtered whenever it reads the string (including an empty str
 associated with a secret name, or the already protected expansion of another entry.
 Reassigning a name only affects the references that come afterwards.
 
+### Load configuration temporarily
+
+`dotenv_scope` applies a `.env` file to the environment and returns a handle that
+removes it again. This is useful to switch to another set of settings for a moment and
+then go back to the environment you started with:
+
+```python
+import os
+from dotenv import dotenv_scope
+
+with dotenv_scope(".env.staging"):
+    os.environ["STAGE"]  # from .env.staging
+
+# the values from .env.staging are gone again
+```
+
+The source is selected like `load_dotenv`: an explicit `dotenv_path`, otherwise a
+`stream`, otherwise `find_dotenv()`, and variable expansion follows the same syntax.
+With `override=False` (the default) keys already visible in the environment are left
+alone and are never injected by the scope; with `override=True` file values win.
+
+A handle can be closed more than once; only the first `handle.close()` has an effect.
+Several scopes may be open at once. The most recently opened scope that wrote a key
+decides the visible value, so closing one of them reveals the value underneath, or the
+original value (or absence) once the last one is closed. If other code changes or
+deletes a key directly between two library calls, that change is treated as the new
+underlying value and invalidates earlier temporary writes for that key.
+
+An ordinary `load_dotenv` still works while a scope is open. Its values are permanent,
+but a temporary value on top stays visible until the scope closes. Expansion and the
+`override=False` decision use the underlying environment only, never the temporary
+values.
+
 ### Load .env files in IPython
 
 You can use dotenv in IPython.  By default, it will use `find_dotenv` to search for a
@@ -165,6 +198,19 @@ Optional flags:
 
 - `-o` to override existing variables.
 - `-v` for increased verbosity.
+
+To switch to another configuration temporarily, open a named scope and close it when
+you are done. The file is located with the same search as `%dotenv`:
+
+```python
+%dotenv --scope staging
+# ... work with the staging configuration ...
+%dotenv --close-scope staging
+```
+
+`--scope NAME [-o] [PATH]` opens a scope and `--close-scope NAME` removes it. Opening a
+second scope with a name that is already active, using an empty name, or closing a name
+that is not active raises a `UsageError` and leaves the environment untouched.
 
 ## Command-line Interface
 

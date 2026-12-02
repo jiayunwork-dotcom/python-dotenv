@@ -9,6 +9,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Added
 
+* `dotenv_scope(dotenv_path=None, *, stream=None, override=False)` loads a dotenv
+  source temporarily and returns a handle whose `close()` removes the injected values.
+  It follows `load_dotenv` for source selection and expansion syntax. Scopes layer:
+  the last scope to write a key decides its value, closing one reveals the value
+  underneath, and direct external changes to a key invalidate earlier temporary
+  writes. `load_dotenv` keeps working while scopes are open, using the underlying
+  environment for expansion and for its `override=False` decision.
+* IPython magic: `%dotenv --scope NAME [-o] [PATH]` opens a named scope and
+  `%dotenv --close-scope NAME` closes it. Duplicate, empty and unknown names raise
+  `UsageError` without touching the environment.
 * `dotenv_values` and stream-based parsing accept a `secret_keys` argument. The named
   keys (case-sensitive) and any entry whose expanded value is derived from them are
   filtered out of the returned dict. Empty key names raise `ValueError`.

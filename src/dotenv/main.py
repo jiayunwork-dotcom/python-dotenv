@@ -5,10 +5,11 @@ import pathlib
 import shutil
 import sys
 import tempfile
+import threading
 from collections import OrderedDict
 from contextlib import contextmanager
-from typing import (IO, Dict, FrozenSet, Iterable, Iterator, List, Mapping,
-                    Optional, Set, Tuple, Union)
+from typing import (IO, Any, Dict, FrozenSet, Iterable, Iterator, List,
+                    Mapping, Optional, Set, Tuple, Union)
 
 from .parser import Binding, parse_stream
 from .variables import Literal, Variable, parse_variables
@@ -20,6 +21,382 @@ from .variables import Literal, Variable, parse_variables
 StrPath = Union[str, "os.PathLike[str]"]
 
 logger = logging.getLogger(__name__)
+
+# Library operations that touch the process environment from within a scope do
+# so under this re-entrant lock, so their effects can always be ordered as if
+# they had run one at a time. The lock is never held while a caller-supplied
+# stream is being read, so a slow stream in one thread does not block another
+# thread from closing an unrelated scope.
+_ENV_LOCK = threading.RLock()
+
+_MISSING = object()
+
+
+class DotEnvScope:
+    """Handle for a temporary environment overlay created by ``dotenv_scope``.
+
+    Calling :meth:`close` more than once is allowed; only the first call has an
+    effect.
+    """
+
+    def __init__(self, name: Optional[str] = None) -> None:
+        self.name = name
+        self._closed = False
+        self._record: Optional["_ScopeRecord"] = None
+
+    @property
+    def closed(self) -> bool:
+        """Whether the scope has been closed."""
+        return self._closed
+
+    def close(self) -> None:
+        """Remove the values injected by this scope.
+
+        Repeated calls do nothing. Keys whose visible value was changed or
+        deleted by other code since the scope was opened are left alone: the
+        change becomes the new underlying state and this scope no longer
+        restores anything. Keys hidden by this scope become visible again,
+        showing the next active layer beneath or the underlying value.
+        """
+        with _ENV_LOCK:
+            if self._closed:
+                return
+            if self._record is not None:
+                _reconcile_external_changes()
+                _remove_scope(self._record)
+            self._closed = True
+
+    def __enter__(self) -> "DotEnvScope":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+
+class _ScopeRecord:
+    """One active scope and the writes for which it is responsible."""
+
+    def __init__(self, handle: DotEnvScope, writes: Mapping[str, str]) -> None:
+        self.handle = handle
+        self.writes: Dict[str, str] = dict(writes)
+        self.active = True
+
+
+# Active scopes from the oldest (bottom) to the newest (top).
+_scope_stack: List[_ScopeRecord] = []
+
+# Underlying value of every key currently supplied by at least one active
+# scope. A missing entry means the key was absent from the underlying
+# environment when temporary writes started.
+_scope_bases: Dict[str, str] = {}
+
+
+def _provided_value(key: str) -> Any:
+    """Value the top-most active scope supplies for ``key``, or ``_MISSING``."""
+    for record in reversed(_scope_stack):
+        if record.active and key in record.writes:
+            return record.writes[key]
+    return _MISSING
+
+
+def _reconcile_external_changes() -> None:
+    """Treat direct environment changes as a new underlying state.
+
+    Must be called with ``_ENV_LOCK`` held. If another piece of code changed or
+    deleted the visible value of a key supplied by a scope between two library
+    operations, that change wins: every temporary write for the key is
+    discarded and the new value (or absence) becomes the underlying state.
+    """
+    written: Set[str] = set()
+    for record in _scope_stack:
+        if record.active:
+            written.update(record.writes)
+
+    for key in written:
+        provided = _provided_value(key)
+        current = os.environ.get(key, _MISSING)
+        if provided is not _MISSING and current == provided:
+            continue
+        for record in _scope_stack:
+            record.writes.pop(key, None)
+        if current is _MISSING:
+            _scope_bases.pop(key, None)
+        else:
+            _scope_bases[key] = current  # type: ignore[assignment]
+
+
+def _scope_snapshot() -> Dict[str, str]:
+    """Visible environment with all temporary writes removed.
+
+    Variable expansion and the ``override=False`` decision use this view, so
+    only the underlying environment and the file being loaded contribute.
+    """
+    snapshot: Dict[str, str] = {}
+    for key, value in os.environ.items():
+        if _provided_value(key) is not _MISSING:
+            base = _scope_bases.get(key)
+            if base is not None:
+                snapshot[key] = base
+            continue
+        snapshot[key] = value
+    return snapshot
+
+
+def _validate_scope_entry(key: str, value: str) -> None:
+    """Reject an entry that ``os.environ`` cannot accept, as ``ValueError``."""
+    if not isinstance(key, str) or not isinstance(value, str):
+        raise ValueError("Environment keys and values must be strings.")
+    if key == "" or "=" in key:
+        raise ValueError(f"Illegal environment variable name {key!r}.")
+    if "\x00" in key or "\x00" in value:
+        raise ValueError("Environment keys and values must not contain null bytes.")
+
+
+def _resolve_values(
+    values: Iterable[Tuple[str, Optional[str]]],
+    env: Mapping[str, Optional[str]],
+    override: bool,
+) -> "OrderedDict[str, Optional[str]]":
+    """Expand references against ``env`` plus the values seen in the file."""
+    resolved: "OrderedDict[str, Optional[str]]" = OrderedDict()
+    for name, value in values:
+        if value is None:
+            result: Optional[str] = None
+        else:
+            lookup: Dict[str, Optional[str]] = {}
+            if override:
+                lookup.update(env)
+                lookup.update(resolved)
+            else:
+                lookup.update(resolved)
+                lookup.update(env)
+            result = "".join(
+                atom.resolve(lookup) for atom in parse_variables(value)
+            )
+        resolved[name] = result
+    return resolved
+
+
+def _open_scope(
+    name: Optional[str],
+    values: Mapping[str, Optional[str]],
+    override: bool,
+) -> DotEnvScope:
+    """Install resolved values as a new top-most scope layer.
+
+    Must be called with ``_ENV_LOCK`` held. Everything is validated before the
+    first write, so a failure leaves no temporary value behind.
+    """
+    visible = dict(os.environ)
+    writes: Dict[str, str] = {}
+    for key, value in values.items():
+        if value is None:
+            continue
+        if not override and key in visible:
+            # Present in the visible environment: never injected, not even if
+            # the value disappears later.
+            continue
+        _validate_scope_entry(key, value)
+        writes[key] = value
+
+    # Remember the underlying value before the writes become visible.
+    for key in writes:
+        if _provided_value(key) is not _MISSING:
+            continue
+        base = visible.get(key, _MISSING)
+        if base is _MISSING:
+            _scope_bases.pop(key, None)
+        else:
+            _scope_bases[key] = base
+
+    handle = DotEnvScope(name)
+    record = _ScopeRecord(handle, writes)
+    handle._record = record
+    _scope_stack.append(record)
+
+    try:
+        for key, value in writes.items():
+            os.environ[key] = value
+    except (ValueError, OSError) as exc:  # pragma: no cover - validated above
+        _remove_scope(record)
+        raise ValueError(str(exc)) from exc
+
+    return handle
+
+
+def _remove_scope(record: _ScopeRecord) -> None:
+    """Drop one layer, restoring whatever should now be visible.
+
+    Must be called with ``_ENV_LOCK`` held.
+    """
+    if not record.active:
+        return
+    record.active = False
+    try:
+        _scope_stack.remove(record)
+    except ValueError:  # pragma: no cover - defensive
+        pass
+
+    for key, expected in record.writes.items():
+        current = os.environ.get(key, _MISSING)
+        below = _provided_value(key)
+        if below is not _MISSING:
+            # A layer underneath still supplies this key: reveal its value.
+            if current == expected:
+                os.environ[key] = below
+            continue
+        if current != expected:
+            # Changed by unrelated code: that is the new underlying state.
+            if current is _MISSING:
+                _scope_bases.pop(key, None)
+            else:
+                _scope_bases[key] = current  # type: ignore[assignment]
+            continue
+        base = _scope_bases.get(key, _MISSING)
+        if base is _MISSING:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = base  # type: ignore[assignment]
+
+    # Forget book-keeping for keys no scope supplies any more.
+    live: Set[str] = set()
+    for other in _scope_stack:
+        if other.active:
+            live.update(other.writes)
+    for key in list(_scope_bases):
+        if key not in live:
+            _scope_bases.pop(key, None)
+
+
+def _parse_scope_source(
+    dotenv_path: Optional[StrPath],
+    stream: Optional[IO[str]],
+    override: bool,
+) -> List[Tuple[str, Optional[str]]]:
+    """Read and parse a scope source without touching the environment.
+
+    Source selection follows ``load_dotenv``. A missing or unreadable file
+    raises ``OSError``; parsing happens outside the lock so a slow stream does
+    not block other operations.
+    """
+    if dotenv_path is None and stream is None:
+        dotenv_path = find_dotenv()
+
+    if stream is not None and not (
+        dotenv_path and os.path.isfile(dotenv_path)
+    ):
+        dotenv = DotEnv(
+            dotenv_path=None,
+            stream=stream,
+            interpolate=True,
+            override=override,
+            encoding="utf-8",
+        )
+    elif dotenv_path and os.path.isfile(dotenv_path):
+        dotenv = DotEnv(
+            dotenv_path=dotenv_path,
+            stream=None,
+            interpolate=True,
+            override=override,
+            encoding="utf-8",
+        )
+    else:
+        # An explicitly named source must exist. ``find_dotenv`` returning an
+        # empty string or a path to something unreadable is an OSError too.
+        raise OSError(f"Could not find or read dotenv file {dotenv_path!r}")
+
+    # Reading happens outside the lock, so a slow stream cannot block other
+    # operations (such as closing an unrelated scope).
+    return dotenv.raw_values()
+
+
+def dotenv_scope(
+    dotenv_path: Optional[StrPath] = None,
+    *,
+    stream: Optional[IO[str]] = None,
+    override: bool = False,
+) -> DotEnvScope:
+    """Load a dotenv source temporarily, without making the change permanent.
+
+    The source is selected exactly like :func:`load_dotenv`: ``dotenv_path`` if
+    given, otherwise ``stream``, otherwise :func:`find_dotenv`. Variable
+    expansion uses the same syntax. Only the underlying environment and the
+    source being loaded contribute values.
+
+    With ``override=False`` (the default), keys already visible in the
+    environment are skipped and are never injected by this scope. With
+    ``override=True``, values from the source take precedence.
+
+    The returned handle may be closed any number of times; the first
+    :meth:`~DotEnvScope.close` removes the values injected by this scope.
+    A missing or unreadable source raises ``OSError`` and an entry that cannot
+    be put into the environment raises ``ValueError``; neither leaves a
+    temporary write behind.
+    """
+    raw = _parse_scope_source(dotenv_path, stream, override)
+    with _ENV_LOCK:
+        _reconcile_external_changes()
+        resolved = _resolve_values(raw, _scope_snapshot(), override)
+        return _open_scope(None, resolved, override)
+
+
+class _ScopeNameError(ValueError):
+    """Raised when a named scope is empty, duplicated or unknown."""
+
+
+def _scope_named(name: str) -> Optional[_ScopeRecord]:
+    for record in reversed(_scope_stack):
+        if record.active and record.handle.name == name:
+            return record
+    return None
+
+
+def _check_scope_name(name: str) -> None:
+    """Raise ``_ScopeNameError`` if ``name`` cannot open a new scope."""
+    if not isinstance(name, str) or name == "":
+        raise _ScopeNameError("Scope name must be a non-empty string.")
+    with _ENV_LOCK:
+        if _scope_named(name) is not None:
+            raise _ScopeNameError(f"Scope {name!r} is already active.")
+
+
+def _open_named_scope(
+    name: str,
+    dotenv_path: Optional[StrPath],
+    stream: Optional[IO[str]],
+    override: bool,
+) -> DotEnvScope:
+    """Open a scope registered under ``name`` (used by the IPython magic).
+
+    Raises :class:`_ScopeNameError` if the name is empty or already used by an
+    active scope. The name is checked before the source is read, and again
+    before installing, so concurrent attempts cannot both succeed.
+    """
+    _check_scope_name(name)
+    with _ENV_LOCK:
+        _reconcile_external_changes()
+
+    raw = _parse_scope_source(dotenv_path, stream, override)
+    with _ENV_LOCK:
+        if _scope_named(name) is not None:
+            raise _ScopeNameError(f"Scope {name!r} is already active.")
+        _reconcile_external_changes()
+        resolved = _resolve_values(raw, _scope_snapshot(), override)
+        return _open_scope(name, resolved, override)
+
+
+def _close_named_scope(name: str) -> None:
+    """Close the active scope registered under ``name`` (IPython magic).
+
+    Raises :class:`_ScopeNameError` when no scope with that name is active.
+    """
+    if not isinstance(name, str) or name == "":
+        raise _ScopeNameError("Scope name must be a non-empty string.")
+    with _ENV_LOCK:
+        record = _scope_named(name)
+        if record is None:
+            raise _ScopeNameError(f"No active scope named {name!r}.")
+        record.handle.close()
 
 
 def with_warn_for_invalid_lines(mappings: Iterator[Binding]) -> Iterator[Binding]:
@@ -50,6 +427,7 @@ class DotEnv:
         self.dotenv_path: Optional[StrPath] = dotenv_path
         self.stream: Optional[IO[str]] = stream
         self._dict: Optional[Dict[str, Optional[str]]] = None
+        self._raw: Optional[List[Tuple[str, Optional[str]]]] = None
         self._resolved: Optional["OrderedDict[str, Optional[str]]"] = None
         self._env_snapshot: Optional[Dict[str, str]] = None
         self._protected_names: Optional[FrozenSet[str]] = None
@@ -93,14 +471,35 @@ class DotEnv:
 
         return self._dict
 
+    def raw_values(self) -> List[Tuple[str, Optional[str]]]:
+        """Return the parsed entries, in file order, without resolving them.
+
+        Duplicate keys are preserved: resolution needs to see each assignment
+        in the order it appears.
+        """
+        if self._raw is None:
+            self._raw = list(self.parse())
+        return self._raw
+
     def resolved_dict(self) -> "OrderedDict[str, Optional[str]]":
         """Return the fully resolved dotenv values without any filtering."""
         if self._resolved is not None:
             return self._resolved
 
-        # Snapshot the process environment before reading the file or stream.
-        self._env_snapshot = dict(os.environ)
-        raw_values = list(self.parse())
+        return self.resolved_with_snapshot(dict(os.environ))
+
+    def resolved_with_snapshot(
+        self,
+        env_snapshot: Mapping[str, str],
+    ) -> "OrderedDict[str, Optional[str]]":
+        """Resolve values against an explicit environment snapshot."""
+        if self._resolved is not None:
+            return self._resolved
+
+        # Snapshot the process environment before reading the file or stream,
+        # unless the caller has supplied the values to expand against.
+        self._env_snapshot = dict(env_snapshot)
+        raw_values = list(self.raw_values())
 
         if self.interpolate:
             if self.secret_keys:
@@ -111,7 +510,11 @@ class DotEnv:
                 )
             else:
                 resolved = OrderedDict(
-                    resolve_variables(raw_values, override=self.override)
+                    resolve_variables(
+                        raw_values,
+                        override=self.override,
+                        env=self._env_snapshot,
+                    )
                 )
                 protected = frozenset()
         else:
@@ -179,14 +582,25 @@ class DotEnv:
         """
         Load the current dotenv as system environment variable.
         """
-        if not self.dict():
+        if not self.raw_values():
             return False
 
-        for k, v in self.dict().items():
-            if k in os.environ and not self.override:
-                continue
-            if v is not None:
-                os.environ[k] = v
+        with _ENV_LOCK:
+            _reconcile_external_changes()
+            snapshot = _scope_snapshot()
+            resolved = self.resolved_with_snapshot(snapshot)
+            hidden = self.protected_names if self.secret_keys else frozenset()
+
+            for k, v in resolved.items():
+                if k in hidden:
+                    continue
+                if not self.override and k in snapshot:
+                    continue
+                if v is not None:
+                    if _provided_value(k) is not _MISSING:
+                        _scope_bases[k] = v
+                    else:
+                        os.environ[k] = v
 
         return True
 
@@ -322,7 +736,14 @@ def unset_key(
 def resolve_variables(
     values: Iterable[Tuple[str, Optional[str]]],
     override: bool,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Mapping[str, Optional[str]]:
+    """Expand references in ``values`` against ``env`` and earlier entries.
+
+    ``env`` defaults to the process environment. It may be an explicit
+    snapshot, which is how scope-aware loading keeps temporary values out of
+    the expansion.
+    """
     new_values: Dict[str, Optional[str]] = {}
 
     for name, value in values:
@@ -330,14 +751,14 @@ def resolve_variables(
             result = None
         else:
             atoms = parse_variables(value)
-            env: Dict[str, Optional[str]] = {}
+            lookup: Dict[str, Optional[str]] = {}
             if override:
-                env.update(os.environ)  # type: ignore
-                env.update(new_values)
+                lookup.update(env if env is not None else os.environ)  # type: ignore
+                lookup.update(new_values)
             else:
-                env.update(new_values)
-                env.update(os.environ)  # type: ignore
-            result = "".join(atom.resolve(env) for atom in atoms)
+                lookup.update(new_values)
+                lookup.update(env if env is not None else os.environ)  # type: ignore
+            result = "".join(atom.resolve(lookup) for atom in atoms)
 
         new_values[name] = result
 

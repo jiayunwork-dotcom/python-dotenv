@@ -2,6 +2,7 @@ from typing import Any, Optional
 
 from .main import (dotenv_values, find_dotenv, get_key, load_dotenv, set_key,
                    unset_key)
+from .main import DotEnvScope, dotenv_scope
 
 
 def load_ipython_extension(ipython: Any) -> None:
@@ -46,4 +47,6 @@ __all__ = ['get_cli_string',
            'set_key',
            'unset_key',
            'find_dotenv',
+           'dotenv_scope',
+           'DotEnvScope',
            'load_ipython_extension']
